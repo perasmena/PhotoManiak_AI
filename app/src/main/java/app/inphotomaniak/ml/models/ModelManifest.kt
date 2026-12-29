@@ -49,7 +49,7 @@ object ModelManifest {
     private const val SIGLIP2_BASE =
         "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/$SIGLIP2_COMMIT"
     private const val RELEASE_BASE =
-        "https://github.com/cocciasecca/PhotoManiak/releases/download/ml-assets-v1"
+        "https://github.com/perasmena/PhotoManiak_AI/releases/download/ml-assets-v1"
 
     val artifacts: Map<ModelArtifactId, ModelArtifactSpec> = linkedMapOf(
         ModelArtifactId.YUNET_2023MAR to ModelArtifactSpec(
