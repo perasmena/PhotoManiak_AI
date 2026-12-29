@@ -139,7 +139,7 @@ fun packDisplayName(packId: ModelPackId): String = when (packId) {
 fun packDescription(packId: ModelPackId): String = when (packId) {
     ModelPackId.FACE_PACK -> "YuNet + SFace (~10 MB). Groups faces locally."
     ModelPackId.SIGLIP2_PACK -> "SigLIP 2 (~250–395 MB). Multilingual EN/FR/DE/IT/ES search."
-    ModelPackId.GEONAMES_CITIES5000 -> "cities5000 (~5 MB download, ~18 MB on disk). Offline city names."
+    ModelPackId.GEONAMES_CITIES5000 -> "cities5000 (~3 MB download, ~6.5 MB on disk). Offline city names."
 }
 
 fun packStatusLabel(state: PackDownloadState): String = when (state.status) {

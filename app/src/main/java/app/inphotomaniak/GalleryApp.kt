@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -144,7 +145,15 @@ import java.time.LocalDate
                     selected = s.screen == key,
                     onClick = { if (key == "timeline") model.collectionView("all") else model.screen(key) },
                     icon = { Icon(icon, label) },
-                    label = { Text(label, maxLines = 1) },
+                    label = {
+                        Text(
+                            label,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    },
                 )
             }
         } } }
