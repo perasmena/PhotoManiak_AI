@@ -11,8 +11,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import app.inphotomaniak.ml.host.HostMediaAsset
+import app.inphotomaniak.ml.host.PhotoManiakHostBridge
+import app.inphotomaniak.ml.host.ThumbnailFetchResult
+import app.inphotomaniak.ml.host.buildCoilThumbnailCacheKey
+import app.inphotomaniak.ml.host.toEligibleHostMediaAsset
+import app.inphotomaniak.ml.prefs.MlPreferences
+import app.inphotomaniak.ml.ui.MlRuntime
+import app.inphotomaniak.ml.ui.MlUiState
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
@@ -40,6 +49,28 @@ class GalleryModel @JvmOverloads constructor(
     internal val casting = CastController(app,viewModelScope)
     internal val updates = AppUpdates(app,viewModelScope)
     private val settings = Settings(app)
+    internal val mlPrefs = MlPreferences(app)
+    private val mlMutableState = MutableStateFlow(
+        MlUiState(
+            mlEnabled = mlPrefs.mlEnabled,
+            mapTilesEnabled = mlPrefs.mapTilesEnabled,
+            mapStyleUrl = mlPrefs.mapStyleUrl,
+            memoriesEnabled = mlPrefs.memoriesEnabled,
+            minFacesThreshold = mlPrefs.minFacesThreshold,
+        )
+    )
+    val mlState: StateFlow<MlUiState> = mlMutableState.asStateFlow()
+    private val mlViewerMutable = MutableStateFlow<Pair<List<String>, Int>?>(null)
+    internal val mlViewerRequest: StateFlow<Pair<List<String>, Int>?> = mlViewerMutable.asStateFlow()
+    var onMlResetWipeLatch: () -> Unit = { mlRuntime.resetWipeLatch() }
+    private val defaultMlFilesDeleted: (Collection<String>) -> Unit = { mlRuntime.onFilesDeleted(it) }
+    var onMlFilesDeleted: (Collection<String>) -> Unit = defaultMlFilesDeleted
+    var onMlSignOutWipe: suspend () -> Unit = { mlRuntime.wipeOnSignOut() }
+    var onMlOpenPhotoViewer: (List<String>, Int) -> Unit = { fileIds, startIndex ->
+        if (fileIds.isNotEmpty()) {
+            mlViewerMutable.value = fileIds to startIndex.coerceIn(0, fileIds.lastIndex)
+        }
+    }
     private val db = AssetDb(app)
     private val collectionDb = CollectionDb(app)
     private var syncJob: Job? = null
@@ -48,6 +79,105 @@ class GalleryModel @JvmOverloads constructor(
     val state = mutable.asStateFlow()
     var driveClient: DriveClient? = null; private set
     var images: ImageLoader? = null; private set
+    internal val mlHostBridge: PhotoManiakHostBridge = object : PhotoManiakHostBridge {
+        override suspend fun listEligibleImageAssets(): List<HostMediaAsset> =
+            state.value.assets.mapNotNull { toEligibleHostMediaAsset(it) }
+
+        override suspend fun getArchivedFileIds(): Set<String> =
+            state.value.collections.archived
+
+        override fun coilThumbnailCacheKey(fileId: String): String {
+            val client = driveClient ?: return ""
+            val asset = state.value.assets.firstOrNull { it.entry.collectionId() == fileId } ?: return ""
+            return buildCoilThumbnailCacheKey(client.account.driveId, asset.entry)
+        }
+
+        override fun coilDiskCache(): DiskCache? = images?.diskCache
+
+        override suspend fun downloadThumbnailBytes(fileId: String): ThumbnailFetchResult =
+            withContext(Dispatchers.IO) {
+                driveClient?.downloadThumbnailBytes(fileId) ?: ThumbnailFetchResult.AuthError(401)
+            }
+
+        override fun openPhotoViewer(fileIds: List<String>, startIndex: Int) {
+            onMlOpenPhotoViewer(fileIds, startIndex)
+        }
+    }
+    internal val mlRuntime: MlRuntime by lazy {
+        MlRuntime.getOrAttachAppInstance(
+            appContext = getApplication(),
+            mlPrefs = mlPrefs,
+            hostBridge = mlHostBridge,
+            totalEligibleCountProvider = { state.value.assets.count { toEligibleHostMediaAsset(it) != null } },
+            driveClientProvider = { driveClient },
+            entryProvider = { fileId ->
+                state.value.assets.firstOrNull { it.entry.collectionId() == fileId }?.entry
+            },
+        )
+    }
+    private var mlObserveJob: Job? = null
+    private var mlOrchestratorObserveJob: Job? = null
+    private fun ensureMlStateObserved() {
+        val runtime = mlRuntime
+        if (mlObserveJob?.isActive != true) {
+            mlObserveJob = viewModelScope.launch {
+                launch {
+                    runtime.modelManager.packStates.collect {
+                        mlMutableState.value = runtime.buildUiState()
+                    }
+                }
+                launch {
+                    runtime.uiTick.collect {
+                        mlMutableState.value = runtime.buildUiState()
+                    }
+                }
+            }
+        }
+        if (mlPrefs.mlEnabled && mlOrchestratorObserveJob?.isActive != true) {
+            mlOrchestratorObserveJob = viewModelScope.launch {
+                runtime.orchestrator.isIndexing.collect {
+                    mlMutableState.value = runtime.buildUiState()
+                }
+            }
+        }
+    }
+    fun refreshMlState() {
+        ensureMlStateObserved()
+        viewModelScope.launch {
+            mlMutableState.value = mlRuntime.buildUiState()
+        }
+    }
+    fun setMlEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlPrefs.mlEnabled = enabled
+            if (enabled) {
+                ensureMlStateObserved()
+                mlRuntime.orchestrator.scheduleDefaultChargingWork()
+            } else {
+                mlRuntime.orchestrator.cancelIndexing()
+            }
+            mlMutableState.value = mlRuntime.buildUiState()
+        }
+    }
+    fun setMapTilesEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlPrefs.mapTilesEnabled = enabled
+            mlMutableState.value = mlRuntime.buildUiState()
+        }
+    }
+    fun setMapStyleUrl(url: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlPrefs.mapStyleUrl = url
+            mlMutableState.value = mlRuntime.buildUiState()
+        }
+    }
+    fun dismissKeystoreResetNotice() {
+        mlRuntime.mlIndexDb.clearKeystoreResetNotice()
+        refreshMlState()
+    }
+    fun consumeMlViewerRequest() {
+        mlViewerMutable.value = null
+    }
     private var scan: Job? = null
     private var scanClient: DriveClient? = null
     private var foreground = scanLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
@@ -86,6 +216,7 @@ class GalleryModel @JvmOverloads constructor(
         settings.clear(); settings.save(state.value.thumbnailSize); settings.save(state.value.themeMode); settings.save(state.value.colorPalette,state.value.customColor); db.replace(emptyList()); db.clearScan(); collectionDb.clear()
         File(getApplication<Application>().cacheDir,"images").deleteRecursively()
         File(getApplication<Application>().cacheDir,"video-thumbs").deleteRecursively()
+        onMlResetWipeLatch()
         manualStop=false;resumeScan=false;forceFullScan=false;recheckScanFolders=false
         settings.save(account); connect(account)
         mutable.update { it.copy(account=account,initialScanComplete=false,rules=FolderRules(),assets=emptyList(),collections=Collections(),syncFolder=null,pendingEdits=0,lastSync=0,syncError=null,collectionView="all",albumId=null,folders=folders,path="/",screen="folders") }
@@ -203,6 +334,11 @@ class GalleryModel @JvmOverloads constructor(
                     client.trash(entry)
                     db.clearScan() // A paused discovery must not reintroduce a file just trashed.
                     db.remove(entry.path)
+                    if (onMlFilesDeleted === defaultMlFilesDeleted) {
+                        mlRuntime.onFilesDeletedLocked(listOf(entry.collectionId()))
+                    } else {
+                        onMlFilesDeleted(listOf(entry.collectionId()))
+                    }
                     deleted.add(entry.path)
                     mutable.update { it.copy(assets=it.assets.filterNot { a -> a.entry.path == entry.path },
                         progress=getApplication<Application>().getString(R.string.delete_progress,deleted.size,entries.size)) }
@@ -315,10 +451,12 @@ class GalleryModel @JvmOverloads constructor(
         casting.stop()
         operation {
             driveClient?.http?.dispatcher?.cancelAll()
+            onMlSignOutWipe()
             images?.memoryCache?.clear(); images?.diskCache?.clear(); images?.shutdown(); images=null
             File(getApplication<Application>().cacheDir,"video-thumbs").deleteRecursively()
             File(getApplication<Application>().cacheDir,"shared").deleteRecursively()
             settings.clear(); db.replace(emptyList()); db.clearScan(); collectionDb.clear(); driveClient=null
+            mlMutableState.value=MlUiState()
             mutable.value=GalleryState(ready=true)
         }
     }

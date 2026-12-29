@@ -1,11 +1,14 @@
 package app.inphotomaniak
 
+import app.inphotomaniak.ml.host.ThumbnailFetchResult
+import kotlinx.coroutines.CancellationException
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class Account(val driveId: String, val token: String) {
@@ -167,6 +170,37 @@ class DriveClient(
     fun thumbnail(path: String): HttpUrl = endpoint("2/drive/${account.driveId}/files/${fileId(path)}/thumbnail")
         .newBuilder().addQueryParameter("width","384").addQueryParameter("height","384").build()
 
+    fun downloadThumbnailBytes(fileId: String): ThumbnailFetchResult {
+        require(fileId.matches(Regex("[0-9]+"))) { "Invalid file ID" }
+        val thumbUrl = endpoint("2/drive/${account.driveId}/files/$fileId/thumbnail")
+            .newBuilder().addQueryParameter("width","384").addQueryParameter("height","384").build()
+        val call = http.newCall(Request.Builder().url(thumbUrl).get().build())
+        return try {
+            call.execute().use { response ->
+                when (response.code) {
+                    200 -> {
+                        val bytes = response.body?.bytes()
+                            ?: return ThumbnailFetchResult.TransientError(200, "Empty thumbnail response")
+                        ThumbnailFetchResult.Ok(bytes)
+                    }
+                    429 -> ThumbnailFetchResult.RateLimited(parseRetryAfterSeconds(response.header("Retry-After")))
+                    401, 403 -> ThumbnailFetchResult.AuthError(response.code)
+                    else -> ThumbnailFetchResult.TransientError(
+                        response.code,
+                        response.message.ifBlank { "HTTP ${response.code}" },
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            if (call.isCanceled() || Thread.currentThread().isInterrupted || e.cause is InterruptedException) {
+                throw e
+            }
+            ThumbnailFetchResult.TransientError(null, e.message ?: "Network error")
+        }
+    }
+
     fun checkResponse(response: Response) {
         if(!response.isSuccessful) throw DriveHttpException(response.code,when(response.code) {
             401 -> "Invalid, expired or revoked token. Create a new one in Infomaniak Manager."
@@ -174,7 +208,7 @@ class DriveClient(
             404 -> "Drive, folder or file not found. Check your kDrive ID."
             429 -> "kDrive request limit reached. Wait a minute, then tap Refresh."
             else -> "kDrive API error (${response.code}). Please try again later."
-        })
+        }, parseRetryAfterSeconds(response.header("Retry-After")))
     }
 
     fun list(path: String): List<RemoteEntry> {
@@ -200,6 +234,133 @@ class DriveClient(
     }
     data class Page(val entries: List<RemoteEntry>,val nextCursor: String?)
     companion object {
+        internal const val MAX_REDIRECT_HOPS = 5
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+
+        internal fun parseRetryAfterSeconds(header: String?): Long? {
+            val value = header?.trim()?.toLongOrNull() ?: return null
+            return value.takeIf { it >= 0L }
+        }
+
+        internal fun isBlockedOsmHost(host: String): Boolean {
+            val normalized = host.trimEnd('.').lowercase(Locale.ROOT)
+            return normalized == "tile.openstreetmap.org" || normalized.endsWith(".tile.openstreetmap.org")
+        }
+
+        internal fun validateMlDownloadUrl(url: HttpUrl) {
+            if (url.scheme != "https") {
+                throw IOException("Only HTTPS model download URLs are allowed: ${url.scheme}")
+            }
+        }
+
+        internal fun validateMapTileUrl(url: HttpUrl, isMapTilesEnabled: () -> Boolean) {
+            if (!isMapTilesEnabled()) {
+                throw IOException("Map tiles disabled by user")
+            }
+            if (url.scheme != "https") {
+                throw IOException("Only HTTPS map tile URLs are allowed: ${url.scheme}")
+            }
+            if (isBlockedOsmHost(url.host)) {
+                throw IOException("Blocked OSM tile host: ${url.host}")
+            }
+        }
+
+        fun createMlDownloadHttp(configure: (OkHttpClient.Builder) -> Unit = {}): OkHttpClient =
+            OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .addInterceptor { chain ->
+                    var request = chain.request().newBuilder().removeHeader("Authorization").build()
+                    var response: Response? = null
+                    for (hop in 0..MAX_REDIRECT_HOPS) {
+                        validateMlDownloadUrl(request.url)
+                        response = chain.proceed(request.newBuilder().removeHeader("Authorization").build())
+                        if (response.code !in REDIRECT_CODES) break
+                        val location = response.header("Location")
+                        val destination = location?.let { request.url.resolve(it) }
+                        response.close()
+                        if (destination == null || hop == MAX_REDIRECT_HOPS) {
+                            throw IOException("Invalid or too many model download redirects")
+                        }
+                        validateMlDownloadUrl(destination)
+                        request = request.newBuilder().url(destination).removeHeader("Authorization").build()
+                    }
+                    requireNotNull(response)
+                }
+                .also(configure)
+                .build()
+
+        fun createMapLibreHttp(
+            isMapTilesEnabled: () -> Boolean,
+            appVersion: String,
+            configure: (OkHttpClient.Builder) -> Unit = {},
+        ): OkHttpClient {
+            val userAgent = "PhotoManiak/$appVersion (https://github.com/cocciasecca/PhotoManiak)"
+            return OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .callTimeout(60, TimeUnit.SECONDS)
+                .addInterceptor { chain ->
+                    var request = chain.request().newBuilder()
+                        .removeHeader("Authorization")
+                        .header("User-Agent", userAgent)
+                        .build()
+                    var response: Response? = null
+                    for (hop in 0..MAX_REDIRECT_HOPS) {
+                        validateMapTileUrl(request.url, isMapTilesEnabled)
+                        response = chain.proceed(
+                            request.newBuilder()
+                                .removeHeader("Authorization")
+                                .header("User-Agent", userAgent)
+                                .build()
+                        )
+                        if (response.code !in REDIRECT_CODES) break
+                        val location = response.header("Location")
+                        val destination = location?.let { request.url.resolve(it) }
+                        response.close()
+                        if (destination == null || hop == MAX_REDIRECT_HOPS) {
+                            throw IOException("Invalid or too many map tile redirects")
+                        }
+                        validateMapTileUrl(destination, isMapTilesEnabled)
+                        request = request.newBuilder()
+                            .url(destination)
+                            .removeHeader("Authorization")
+                            .header("User-Agent", userAgent)
+                            .build()
+                    }
+                    requireNotNull(response)
+                }
+                .addNetworkInterceptor { chain ->
+                    val request = chain.request().newBuilder()
+                        .removeHeader("Authorization")
+                        .header("User-Agent", userAgent)
+                        .build()
+                    validateMapTileUrl(request.url, isMapTilesEnabled)
+                    val response = chain.proceed(request)
+                    if (response.code in REDIRECT_CODES) {
+                        val location = response.header("Location")
+                        val destination = location?.let { request.url.resolve(it) }
+                        if (destination == null) {
+                            response.close()
+                            throw IOException("Invalid map tile redirect")
+                        }
+                        try {
+                            validateMapTileUrl(destination, isMapTilesEnabled)
+                        } catch (e: IOException) {
+                            response.close()
+                            throw e
+                        }
+                    }
+                    response
+                }
+                .also(configure)
+                .build()
+        }
+
         fun displayPath(path: String): String = java.net.URLDecoder.decode(path.replace("+","%2B"),"UTF-8").replace(Regex("/\\d+~"),"/")
         fun parsePage(text: String,parent: String): Page {
             val json=JSONObject(text)
@@ -228,4 +389,4 @@ class DriveClient(
     }
 }
 
-internal class DriveHttpException(val status: Int, message: String): IOException(message)
+internal class DriveHttpException(val status: Int, message: String, val retryAfterSeconds: Long? = null): IOException(message)

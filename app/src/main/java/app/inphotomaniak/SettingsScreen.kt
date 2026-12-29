@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.inphotomaniak.ml.ui.MlSettingsNavRow
 
 @Composable internal fun SettingsScreen(s: GalleryState,model: GalleryModel) {
     var confirm by remember { mutableStateOf(false) }
@@ -32,6 +33,23 @@ import androidx.compose.ui.unit.dp
         PaletteSettings(s,model)
         HorizontalDivider()
         CollectionSyncSettings(s,model)
+        HorizontalDivider()
+        Text("On-Device Intelligence", style = MaterialTheme.typography.titleMedium)
+        MlSettingsNavRow(
+            title = "On-Device Intelligence",
+            subtitle = "Local face clustering, semantic search, offline places, and model packs",
+            onClick = { model.screen("ml_settings") },
+        )
+        MlSettingsNavRow(
+            title = "Muted people & dates",
+            subtitle = "Manage hidden memories, people, and muted date ranges",
+            onClick = { model.screen("muted_memories") },
+        )
+        MlSettingsNavRow(
+            title = "Licenses & Data Attribution",
+            subtitle = "Model licenses, GeoNames CC BY 4.0, and OpenStreetMap ODbL",
+            onClick = { model.screen("licenses") },
+        )
         HorizontalDivider()
         Text(stringResource(R.string.signed_in_token));Text(stringResource(R.string.connected_drive,s.account?.driveId.orEmpty()),color=MaterialTheme.colorScheme.primary)
         HorizontalDivider()
