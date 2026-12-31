@@ -143,9 +143,12 @@ object MlIndexingPolicy {
 }
 
 interface MlIndexingStore {
-    fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>): Int
-    suspend fun reconcileAndUpsertAssetsLocked(assets: List<HostMediaAsset>): Int =
-        reconcileAndUpsertAssets(assets)
+    fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>, allowPruning: Boolean = true): Int
+    suspend fun reconcileAndUpsertAssetsLocked(
+        assets: List<HostMediaAsset>,
+        allowPruning: Boolean = true,
+    ): Int =
+        reconcileAndUpsertAssets(assets, allowPruning)
     fun getActiveVersions(): ActivePipelineVersions
     fun selectNextPendingBatch(active: ActivePipelineVersions, limit: Int): List<PendingMediaRow>
     fun countIndexedAndTotal(active: ActivePipelineVersions): Pair<Int, Int>
@@ -165,11 +168,14 @@ class MlDbIndexingStore(
     private val onEnsureActiveVersionsSeeded: () -> Unit = {},
 ) : MlIndexingStore {
 
-    override fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>): Int =
-        mlIndexDb.reconcileAndUpsertAssets(assets)
+    override fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>, allowPruning: Boolean): Int =
+        mlIndexDb.reconcileAndUpsertAssets(assets, allowPruning)
 
-    override suspend fun reconcileAndUpsertAssetsLocked(assets: List<HostMediaAsset>): Int =
-        mlIndexDb.reconcileAndUpsertAssetsLocked(assets)
+    override suspend fun reconcileAndUpsertAssetsLocked(
+        assets: List<HostMediaAsset>,
+        allowPruning: Boolean,
+    ): Int =
+        mlIndexDb.reconcileAndUpsertAssetsLocked(assets, allowPruning)
 
     override fun getActiveVersions(): ActivePipelineVersions {
         onEnsureActiveVersionsSeeded()
@@ -437,7 +443,8 @@ class MlIndexingRunner(
 
         try {
             val eligible = hostBridge.listEligibleImageAssets()
-            store.reconcileAndUpsertAssetsLocked(eligible)
+            val allowPruning = eligible.isNotEmpty() && hostBridge.isInitialScanComplete()
+            store.reconcileAndUpsertAssetsLocked(eligible, allowPruning = allowPruning)
 
             val active = store.getActiveVersions()
             if (!active.hasAnyActive) {

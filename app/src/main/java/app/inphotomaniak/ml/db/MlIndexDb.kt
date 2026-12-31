@@ -31,7 +31,7 @@ import javax.crypto.spec.GCMParameterSpec
 interface MlIndexDb {
     fun beginWipeLatch()
     fun resetWipeLatch()
-    fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>): Int
+    fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>, allowPruning: Boolean = true): Int
     fun deleteFiles(fileIds: Collection<String>)
     fun markDecodeCorrupt(fileId: String, errorCode: String)
     fun getCheckpoint(pipeline: String): CheckpointRow?
@@ -116,8 +116,11 @@ class EncryptedMlIndexDb(
      * Serializes [reconcileAndUpsertAssets] with [indexMutationMutex].
      * MUST NOT be called by a coroutine already holding [indexMutationMutex] (non-reentrant).
      */
-    suspend fun reconcileAndUpsertAssetsLocked(assets: List<HostMediaAsset>): Int =
-        indexMutationMutex.withLock { reconcileAndUpsertAssets(assets) }
+    suspend fun reconcileAndUpsertAssetsLocked(
+        assets: List<HostMediaAsset>,
+        allowPruning: Boolean = true,
+    ): Int =
+        indexMutationMutex.withLock { reconcileAndUpsertAssets(assets, allowPruning) }
 
     /**
      * Serializes [deleteFiles] with [indexMutationMutex].
@@ -137,7 +140,8 @@ class EncryptedMlIndexDb(
      * Low-level synchronous reconcile. Prefer [reconcileAndUpsertAssetsLocked] from suspend callers
      * not already holding [indexMutationMutex].
      */
-    override fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>): Int {
+    override fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>, allowPruning: Boolean): Int {
+        if (assets.isEmpty()) return 0
         val deduped = LinkedHashMap<String, HostMediaAsset>(assets.size)
         for (asset in assets) {
             deduped[asset.fileId] = asset
@@ -155,7 +159,11 @@ class EncryptedMlIndexDb(
                     }
                 }
 
-                val removedIds = existing.keys.filter { it !in deduped.keys }
+                val removedIds = if (allowPruning) {
+                    existing.keys.filter { it !in deduped.keys }
+                } else {
+                    emptyList()
+                }
                 val etagChangedAssets = ArrayList<HostMediaAsset>()
                 val unchangedAssets = ArrayList<HostMediaAsset>()
                 val newAssets = ArrayList<HostMediaAsset>()

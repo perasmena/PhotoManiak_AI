@@ -87,6 +87,9 @@ class MlRuntime(
         override suspend fun listEligibleImageAssets(): List<HostMediaAsset> =
             activeHostBridge.listEligibleImageAssets()
 
+        override fun isInitialScanComplete(): Boolean =
+            activeHostBridge.isInitialScanComplete()
+
         override suspend fun getArchivedFileIds(): Set<String> =
             activeHostBridge.getArchivedFileIds()
 
@@ -847,6 +850,9 @@ class MlRuntime(
                     withContext(Dispatchers.IO) {
                         refreshHeadlessAssetCache().values.mapNotNull { toEligibleHostMediaAsset(it) }
                     }
+
+                override fun isInitialScanComplete(): Boolean =
+                    Settings(appCtx).initialScanComplete()
 
                 override suspend fun getArchivedFileIds(): Set<String> =
                     withContext(Dispatchers.IO) {

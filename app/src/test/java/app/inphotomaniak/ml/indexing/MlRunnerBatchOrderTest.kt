@@ -274,6 +274,7 @@ class MlRunnerBatchOrderTest {
     private fun makeRunner(
         store: FakeStore,
         thumbnailProvider: ThumbnailProvider,
+        hostBridge: PhotoManiakHostBridge = FakeHostBridge(),
         guard: ThermalAndMemoryGuard = object : ThermalAndMemoryGuard {
             override fun checkCanContinue() = GuardCheckResult(true, null)
         },
@@ -283,7 +284,7 @@ class MlRunnerBatchOrderTest {
         coordinator: InferenceSessionCoordinator = FakeCoordinator(),
         clockMs: () -> Long = { 0L },
     ): MlIndexingRunner = MlIndexingRunner(
-        hostBridge = FakeHostBridge(),
+        hostBridge = hostBridge,
         store = store,
         thumbnailProvider = thumbnailProvider,
         guard = guard,
@@ -349,10 +350,14 @@ class MlRunnerBatchOrderTest {
         val corruptCalls = mutableListOf<Pair<String, String>>()
         val geoSaved = mutableMapOf<String, String>()
         val checkpoints = mutableMapOf<String, CheckpointRow>()
+        val reconcileCalls = mutableListOf<Pair<List<HostMediaAsset>, Boolean>>()
 
         fun copyWithActive(newActive: ActivePipelineVersions): FakeStore = this.also { active = newActive }
 
-        override fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>): Int = 0
+        override fun reconcileAndUpsertAssets(assets: List<HostMediaAsset>, allowPruning: Boolean): Int {
+            reconcileCalls.add(assets to allowPruning)
+            return 0
+        }
         override fun getActiveVersions(): ActivePipelineVersions = active
         override fun selectNextPendingBatch(active: ActivePipelineVersions, limit: Int): List<PendingMediaRow> {
             val corruptIds = corruptCalls.map { it.first }.toSet()
@@ -420,5 +425,83 @@ class MlRunnerBatchOrderTest {
         }
 
         override suspend fun <T> withMutationLock(block: suspend () -> T): T = block()
+    }
+
+    @Test
+    fun runChunkDisablesPruningWhenInitialScanIncompleteOrEligibleEmpty() = runBlocking {
+        val sampleAsset = HostMediaAsset(
+            fileId = "1",
+            etag = "e1",
+            capturedMs = 100L,
+            exifLat = null,
+            exifLon = null,
+            mimeType = "image/jpeg",
+        )
+        val unusedThumbs = FakeThumbnailProvider { ThumbnailDecodeResult.TransientError(500, "unused") }
+
+        val storeIncomplete = FakeStore(ActivePipelineVersions(null, null, null), emptyList())
+        val runnerIncomplete = makeRunner(
+            store = storeIncomplete,
+            thumbnailProvider = unusedThumbs,
+            hostBridge = object : PhotoManiakHostBridge {
+                override suspend fun listEligibleImageAssets(): List<HostMediaAsset> = listOf(sampleAsset)
+                override fun isInitialScanComplete(): Boolean = false
+                override suspend fun getArchivedFileIds(): Set<String> = emptySet()
+                override fun coilThumbnailCacheKey(fileId: String): String = ""
+                override fun coilDiskCache(): DiskCache? = null
+                override suspend fun downloadThumbnailBytes(fileId: String): ThumbnailFetchResult =
+                    ThumbnailFetchResult.TransientError(null, "unused")
+                override fun openPhotoViewer(fileIds: List<String>, startIndex: Int) = Unit
+            },
+        )
+        runnerIncomplete.runChunk(isStopped = { false })
+        assertEquals(listOf(listOf(sampleAsset) to false), storeIncomplete.reconcileCalls)
+
+        val storeEmpty = FakeStore(ActivePipelineVersions(null, null, null), emptyList())
+        val runnerEmpty = makeRunner(
+            store = storeEmpty,
+            thumbnailProvider = unusedThumbs,
+            hostBridge = object : PhotoManiakHostBridge {
+                override suspend fun listEligibleImageAssets(): List<HostMediaAsset> = emptyList()
+                override fun isInitialScanComplete(): Boolean = true
+                override suspend fun getArchivedFileIds(): Set<String> = emptySet()
+                override fun coilThumbnailCacheKey(fileId: String): String = ""
+                override fun coilDiskCache(): DiskCache? = null
+                override suspend fun downloadThumbnailBytes(fileId: String): ThumbnailFetchResult =
+                    ThumbnailFetchResult.TransientError(null, "unused")
+                override fun openPhotoViewer(fileIds: List<String>, startIndex: Int) = Unit
+            },
+        )
+        runnerEmpty.runChunk(isStopped = { false })
+        assertEquals(listOf(emptyList<HostMediaAsset>() to false), storeEmpty.reconcileCalls)
+    }
+
+    @Test
+    fun runChunkEnablesPruningWhenInitialScanCompleteAndEligibleNonEmpty() = runBlocking {
+        val sampleAsset = HostMediaAsset(
+            fileId = "1",
+            etag = "e1",
+            capturedMs = 100L,
+            exifLat = null,
+            exifLon = null,
+            mimeType = "image/jpeg",
+        )
+        val store = FakeStore(ActivePipelineVersions(null, null, null), emptyList())
+        val runner = makeRunner(
+            store = store,
+            thumbnailProvider = FakeThumbnailProvider { ThumbnailDecodeResult.TransientError(500, "unused") },
+            hostBridge = object : PhotoManiakHostBridge {
+                override suspend fun listEligibleImageAssets(): List<HostMediaAsset> = listOf(sampleAsset)
+                override fun isInitialScanComplete(): Boolean = true
+                override suspend fun getArchivedFileIds(): Set<String> = emptySet()
+                override fun coilThumbnailCacheKey(fileId: String): String = ""
+                override fun coilDiskCache(): DiskCache? = null
+                override suspend fun downloadThumbnailBytes(fileId: String): ThumbnailFetchResult =
+                    ThumbnailFetchResult.TransientError(null, "unused")
+                override fun openPhotoViewer(fileIds: List<String>, startIndex: Int) = Unit
+            },
+        )
+        runner.runChunk(isStopped = { false })
+        assertEquals(listOf(listOf(sampleAsset) to true), store.reconcileCalls)
     }
 }

@@ -83,6 +83,9 @@ class GalleryModel @JvmOverloads constructor(
         override suspend fun listEligibleImageAssets(): List<HostMediaAsset> =
             state.value.assets.mapNotNull { toEligibleHostMediaAsset(it) }
 
+        override fun isInitialScanComplete(): Boolean =
+            state.value.initialScanComplete
+
         override suspend fun getArchivedFileIds(): Set<String> =
             state.value.collections.archived
 

@@ -34,6 +34,7 @@ sealed interface ThumbnailFetchResult {
 
 interface PhotoManiakHostBridge {
     suspend fun listEligibleImageAssets(): List<HostMediaAsset>
+    fun isInitialScanComplete(): Boolean = true
     suspend fun getArchivedFileIds(): Set<String>
     fun coilThumbnailCacheKey(fileId: String): String
     fun coilDiskCache(): DiskCache?
